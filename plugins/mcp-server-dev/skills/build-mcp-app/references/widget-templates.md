@@ -2,19 +2,33 @@
 
 Minimal HTML scaffolds for the common widget shapes. Copy, fill in, ship.
 
-All templates use the `App` class from `@modelcontextprotocol/ext-apps` via ESM CDN. They're intentionally framework-free — widgets are small enough that React/Vue hydration cost usually isn't worth it.
+All templates inline the `App` class from `@modelcontextprotocol/ext-apps` at build time — the iframe's CSP blocks CDN script imports. They're intentionally framework-free; widgets are small enough that React/Vue hydration cost usually isn't worth it.
 
 ---
 
 ## Serving widget HTML
 
-Widgets are static HTML — data arrives at runtime via `ontoolresult`, not baked in. Store each widget as a string constant or read from disk:
+Widgets are static HTML with one placeholder: `/*__EXT_APPS_BUNDLE__*/` gets replaced at server startup with the `ext-apps/app-with-deps` bundle (rewritten to expose `globalThis.ExtApps`).
 
 ```typescript
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { registerAppResource, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 
-const pickerHtml = readFileSync("./widgets/picker.html", "utf8");
+const require = createRequire(import.meta.url);
+
+const bundle = readFileSync(
+  require.resolve("@modelcontextprotocol/ext-apps/app-with-deps"), "utf8",
+).replace(/export\{([^}]+)\};?\s*$/, (_, body) =>
+  "globalThis.ExtApps={" +
+  body.split(",").map((p) => {
+    const [local, exported] = p.split(" as ").map((s) => s.trim());
+    return `${exported ?? local}:${local}`;
+  }).join(",") + "};",
+);
+
+const pickerHtml = readFileSync("./widgets/picker.html", "utf8")
+  .replace("/*__EXT_APPS_BUNDLE__*/", () => bundle);
 
 registerAppResource(server, "Picker", "ui://widgets/picker.html", {},
   async () => ({
@@ -22,6 +36,8 @@ registerAppResource(server, "Picker", "ui://widgets/picker.html", {},
   }),
 );
 ```
+
+Bundle once per server startup (or at build time); reuse the `bundle` string across all widget templates.
 
 ---
 
@@ -39,8 +55,9 @@ registerAppResource(server, "Picker", "ui://widgets/picker.html", {},
 </style>
 <ul id="list"></ul>
 <script type="module">
-  import { App } from "https://esm.sh/@modelcontextprotocol/ext-apps@1.2.2";
-
+/*__EXT_APPS_BUNDLE__*/
+const { App } = globalThis.ExtApps;
+(async () => {
   const app = new App({ name: "Picker", version: "1.0.0" }, {});
   const ul = document.getElementById("list");
 
@@ -61,6 +78,7 @@ registerAppResource(server, "Picker", "ui://widgets/picker.html", {},
   };
 
   await app.connect();
+})();
 </script>
 ```
 
@@ -85,8 +103,9 @@ registerAppResource(server, "Picker", "ui://widgets/picker.html", {},
   <button id="confirm" class="danger">Confirm</button>
 </div>
 <script type="module">
-  import { App } from "https://esm.sh/@modelcontextprotocol/ext-apps@1.2.2";
-
+/*__EXT_APPS_BUNDLE__*/
+const { App } = globalThis.ExtApps;
+(async () => {
   const app = new App({ name: "Confirm", version: "1.0.0" }, {});
 
   app.ontoolresult = ({ content }) => {
@@ -103,6 +122,7 @@ registerAppResource(server, "Picker", "ui://widgets/picker.html", {},
   document.getElementById("cancel").addEventListener("click", () => {
     app.sendMessage({ role: "user", content: [{ type: "text", text: "Cancelled." }] });
   });
+})();
 </script>
 ```
 
@@ -125,8 +145,9 @@ registerAppResource(server, "Picker", "ui://widgets/picker.html", {},
 <p id="label">Starting…</p>
 <div class="bar"><div id="fill" class="fill" style="width:0%"></div></div>
 <script type="module">
-  import { App } from "https://esm.sh/@modelcontextprotocol/ext-apps@1.2.2";
-
+/*__EXT_APPS_BUNDLE__*/
+const { App } = globalThis.ExtApps;
+(async () => {
   const app = new App({ name: "Progress", version: "1.0.0" }, {});
   const label = document.getElementById("label");
   const fill = document.getElementById("fill");
@@ -146,6 +167,7 @@ registerAppResource(server, "Picker", "ui://widgets/picker.html", {},
   };
 
   await app.connect();
+})();
 </script>
 ```
 
@@ -180,8 +202,9 @@ registerAppTool(server, "show_chart", {
 <style>body { font: 14px system-ui; margin: 12px; }</style>
 <canvas id="chart" width="400" height="200"></canvas>
 <script type="module">
-  import { App } from "https://esm.sh/@modelcontextprotocol/ext-apps@1.2.2";
-
+/*__EXT_APPS_BUNDLE__*/
+const { App } = globalThis.ExtApps;
+(async () => {
   const app = new App({ name: "Chart", version: "1.0.0" }, {});
 
   app.ontoolresult = ({ content }) => {
@@ -195,5 +218,32 @@ registerAppTool(server, "show_chart", {
   await app.connect();
 
   function drawChart(canvas, points) { /* ... */ }
+})();
 </script>
 ```
+
+---
+
+## Carousel (multi-item display with actions)
+
+For presenting multiple items (product picks, search results) in a horizontal scroll rail. Patterns that tested well:
+
+- **Skip nav chevrons** — users know how to scroll. `scroll-snap-type` can cause a few-px-off-flush initial render; omit it and `scrollLeft = 0` after rendering.
+- **Layout-fork by item count** — `items.length === 1` → detail/PDP layout, `> 1` → carousel. Handle in widget JS, keep the tool schema flat.
+- **Put Claude's reasoning in each item** — a `note` field rendered as a small callout on the card gives users the "why" inline.
+- **Silent state via `updateModelContext`** — cart/selection changes should inform Claude without spamming the chat. Reserve `sendMessage` for terminal actions ("checkout", "done").
+- **Outbound links via `app.openLink`** — `window.open` and `<a target="_blank">` are blocked by the sandbox.
+
+```html
+<style>
+  .rail { display: flex; gap: 10px; overflow-x: auto; padding: 12px; scrollbar-width: none; }
+  .rail::-webkit-scrollbar { display: none; }
+  .card { flex: 0 0 220px; border: 1px solid #ddd; border-radius: 6px; padding: 10px; }
+  .thumb-box { aspect-ratio: 1 / 1; display: grid; place-items: center; background: #f7f8f8; }
+  .thumb { max-width: 100%; max-height: 100%; object-fit: contain; }
+  .note { font-size: 12px; color: #666; border-left: 3px solid orange; padding: 2px 8px; margin: 8px 0; }
+</style>
+<div class="rail" id="rail"></div>
+```
+
+**Images:** the iframe CSP blocks remote `img-src`. Fetch thumbnails server-side in the tool handler, embed as `data:` URLs in the JSON payload, and render from those. Add `referrerpolicy="no-referrer"` as a fallback.
